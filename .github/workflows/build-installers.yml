@@ -6,7 +6,13 @@ name: Build installers
 #   Windows   VirtualScannerSetup-<version>.exe            Inno Setup installer
 #             VirtualScanner-<version>-win64-portable.zip  unpack-and-use ZIP
 #   Linux     sane-custom-scanner_<version>_amd64.deb      Debian/Ubuntu package
+#             sane-custom-scanner_<version>_arm64.deb      Debian/Ubuntu package
+#             sane-custom-scanner_<version>_loong64.deb    LoongArch64 package
 #   macOS     VirtualScanner-<version>.pkg                 installer package
+#
+# The Linux packages are built in a matrix: amd64 and arm64 natively on the
+# matching hosted runner, LoongArch64 cross compiled on x86_64 with the
+# Loongson GNU toolchain (GitHub does not host a loong64 runner).
 #
 # Every package ships the 11 sample images, so the virtual scanner cycles
 # through them right after the installation.
@@ -149,13 +155,32 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
-  # Linux: SANE backend -> .deb
+  # Linux: SANE backend -> .deb for amd64, arm64 and loong64
+  #
+  # amd64/arm64 are built natively on the matching hosted runner, LoongArch64
+  # has no hosted runner and is cross compiled with the Loongson GNU toolchain.
   # ---------------------------------------------------------------------------
   linux:
-    name: Linux package
-    runs-on: ubuntu-latest
+    name: Linux package (${{ matrix.deb_arch }})
     needs: resolve
-    timeout-minutes: 30
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - deb_arch: amd64
+            runner: ubuntu-24.04
+            multiarch: x86_64-linux-gnu
+            cross: false
+          - deb_arch: arm64
+            runner: ubuntu-24.04-arm
+            multiarch: aarch64-linux-gnu
+            cross: false
+          - deb_arch: loong64
+            runner: ubuntu-24.04
+            multiarch: loongarch64-linux-gnu
+            cross: true
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
@@ -165,11 +190,72 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential libsane-dev sane-utils imagemagick dpkg-dev
 
+      # The backend only needs the SANE *headers* - it exports the sane_*
+      # entry points and calls no libsane symbol, so a target libsane is not
+      # needed to link it.
+      - name: Install the LoongArch64 cross toolchain
+        if: matrix.cross
+        env:
+          TOOLCHAIN_TAG: '2026.10.13'
+          TOOLCHAIN_ASSET: x86_64-cross-tools-loongarch64-binutils_2.47-gcc_16.2.0-glibc_2.44.tar.xz
+        run: |
+          set -euo pipefail
+
+          root="$RUNNER_TEMP/loongarch64-toolchain"
+          mkdir -p "$root"
+          curl -fsSL --retry 3 --retry-delay 5 \
+            "https://github.com/loongson/build-tools/releases/download/${TOOLCHAIN_TAG}/${TOOLCHAIN_ASSET}" \
+            -o "$root/toolchain.tar.xz"
+          tar -xJf "$root/toolchain.tar.xz" -C "$root"
+
+          # The release tarball has no fixed top level layout, locate the bin/
+          # that holds the cross compiler instead of assuming one.
+          cross_cc="$(find "$root" -maxdepth 4 -type f -name 'loongarch64*-gcc' | head -1)"
+          if [ -z "$cross_cc" ]; then
+            echo "::error::the LoongArch64 cross compiler was not found in the tarball"
+            exit 1
+          fi
+          bin_dir="$(dirname "$cross_cc")"
+          prefix="$(dirname "$bin_dir")"
+          cc="$(basename "$cross_cc")"
+          echo "cross compiler: $bin_dir/$cc"
+          "$bin_dir/$cc" --version | head -1
+
+          # -print-sysroot reports a build time path for some toolchains; fall
+          # back to the sysroot shipped next to bin/ when it does not exist.
+          sysroot="$("$bin_dir/$cc" -print-sysroot || true)"
+          if [ -z "$sysroot" ] || [ "$sysroot" = "/" ] || [ ! -d "$sysroot" ]; then
+            sysroot="$(find "$prefix" -maxdepth 1 -type d -name 'loongarch64*-linux-gnu' | head -1)"
+          fi
+          if [ ! -d "$sysroot" ]; then
+            echo "::error::the LoongArch64 target sysroot was not found"
+            exit 1
+          fi
+          echo "target sysroot: $sysroot"
+
+          # The SANE headers are architecture independent. Copy them into a
+          # directory of their own so that -I does not expose the x86_64
+          # headers (and with them the x86_64 bits/ headers) to the cross gcc.
+          mkdir -p "$RUNNER_TEMP/sane-headers"
+          cp -r /usr/include/sane "$RUNNER_TEMP/sane-headers/sane"
+
+          {
+            echo "CC=$cc"
+            echo "EXTRA_CFLAGS=--sysroot=$sysroot -I$RUNNER_TEMP/sane-headers"
+            echo "LDLIBS="
+          } >> "$GITHUB_ENV"
+          echo "$bin_dir" >> "$GITHUB_PATH"
+
       - name: Self test the backend
+        if: ${{ !matrix.cross }}
         run: make -C linux test
 
       - name: Build the sample images and the .deb
-        run: make -C linux deb VERSION="${{ needs.resolve.outputs.version }}"
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          ARCH: ${{ matrix.deb_arch }}
+          MULTIARCH: ${{ matrix.multiarch }}
+        run: make -C linux deb VERSION="$VERSION" ARCH="$ARCH" MULTIARCH="$MULTIARCH"
 
       - name: Inspect the package
         run: |
@@ -178,10 +264,19 @@ jobs:
           dpkg-deb --info "$deb"
           dpkg-deb --contents "$deb"
 
+      - name: Verify the cross compiled backend
+        if: matrix.cross
+        run: |
+          lib=linux/libsane-custom_scanner.so.1
+          file "$lib"
+          "${CC%-gcc}-readelf" -h "$lib"
+          echo "--- glibc versions required by the backend"
+          "${CC%-gcc}-readelf" -V "$lib" | grep -i glibc || true
+
       - name: Upload the package
         uses: actions/upload-artifact@v4
         with:
-          name: linux
+          name: linux-${{ matrix.deb_arch }}
           path: linux/dist/*.deb
           if-no-files-found: error
           retention-days: 7
@@ -283,7 +378,9 @@ jobs:
             | --- | --- | --- |
             | Windows | `VirtualScannerSetup-${{ needs.resolve.outputs.version }}.exe` | Run it (asks for administrator rights) and scan with twacker / the [Dynamic Web TWAIN demo](https://demo.dynamsoft.com/web-twain/). |
             | Windows | `VirtualScanner-${{ needs.resolve.outputs.version }}-win64-portable.zip` | Unpack into `C:\Windows\twain_64\sample2` and run `configure-samples.cmd`. |
-            | Linux | `sane-custom-scanner_${{ needs.resolve.outputs.version }}_amd64.deb` | `sudo apt install ./sane-custom-scanner_<version>_amd64.deb`, then `scanimage -L`. |
+            | Linux x86_64 | `sane-custom-scanner_${{ needs.resolve.outputs.version }}_amd64.deb` | `sudo apt install ./sane-custom-scanner_<version>_amd64.deb`, then `scanimage -L`. |
+            | Linux arm64 | `sane-custom-scanner_${{ needs.resolve.outputs.version }}_arm64.deb` | `sudo apt install ./sane-custom-scanner_<version>_arm64.deb`, then `scanimage -L`. |
+            | Linux LoongArch64 | `sane-custom-scanner_${{ needs.resolve.outputs.version }}_loong64.deb` | `sudo apt install ./sane-custom-scanner_<version>_loong64.deb`, then `scanimage -L`. |
             | macOS | `VirtualScanner-${{ needs.resolve.outputs.version }}.pkg` | Run the one-line installer below (see Notes), then open Image Capture. |
 
             Notes
@@ -304,8 +401,12 @@ jobs:
               repository secrets (see `macos/Scripts/package.sh`) and rebuild.
             * Windows: a TWAIN Data Source Manager (`twaindsm.dll` / `twain_32.dll`) must be
               present - every scanner driver or Dynamic Web TWAIN installs one.
-            * Linux: the backend is installed together with its configuration, the sample
-              images and the `dll.d` drop-in that enables it; check the sample folder at
-              `/usr/share/custom_scanner/images`.
+            * Linux: pick the package that matches `dpkg --print-architecture`. The backend
+              is installed together with its configuration, the sample images and the
+              `dll.d` drop-in that enables it; check the sample folder at
+              `/usr/share/custom_scanner/images`. The library goes to
+              `/usr/lib/<multiarch>/sane`, i.e. `loongarch64-linux-gnu` for `loong64`;
+              Loongnix/UOS keep their SANE backends in `/usr/lib64/sane` - symlink it
+              there on those distributions.
             * All packages are built from the sources of this tag unless the workflow was
               started manually without a compiler available.

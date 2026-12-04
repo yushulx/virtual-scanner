@@ -13,6 +13,17 @@
 #   DESTDIR=/tmp/pkgroot  staging directory (used by packaging)
 #   IMAGE_DIR=...         compiled-in default image directory
 #   VERSION=1.2.3         version reported by "make deb"
+#   MULTIARCH=...         target multiarch tuple (needed when cross compiling)
+#   CC=...                compiler (e.g. loongarch64-unknown-linux-gnu-gcc)
+#   EXTRA_CFLAGS=...      extra compiler flags (e.g. -I<sane headers>, --sysroot=...)
+#   LDLIBS=               empty when cross compiling: the backend exports the
+#                         sane_* entry points and calls no libsane symbol, so it
+#                         does not have to be linked against libsane at all
+#
+# Cross compile the backend for another architecture, for example:
+#   make CC=loongarch64-unknown-linux-gnu-gcc \
+#        EXTRA_CFLAGS="--sysroot=/opt/loongarch64-unknown-linux-gnu -I/tmp/sane-headers" \
+#        MULTIARCH=loongarch64-linux-gnu LDLIBS=
 
 BACKEND   := custom_scanner
 LIB       := libsane-$(BACKEND).so.1
@@ -25,7 +36,7 @@ CONF_DIR  ?= /etc/sane.d
 SHARE_DIR ?= $(PREFIX)/share/$(BACKEND)
 IMAGE_DIR ?= $(SHARE_DIR)/images
 
-MULTIARCH := $(shell dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || gcc -print-multiarch 2>/dev/null)
+MULTIARCH ?= $(shell dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || gcc -print-multiarch 2>/dev/null)
 ifeq ($(strip $(MULTIARCH)),)
   ifneq ($(wildcard $(PREFIX)/lib64),)
     SANE_LIB_DIR ?= $(PREFIX)/lib64/sane
@@ -40,6 +51,8 @@ CC       ?= cc
 CFLAGS   ?= -O2 -g
 CFLAGS   += -fPIC -std=gnu99 -Wall -Wextra
 CFLAGS   += -DCUSTOM_SCANNER_DEFAULT_DIR=\"$(IMAGE_DIR)\"
+CFLAGS   += $(EXTRA_CFLAGS)
+LDFLAGS  += $(EXTRA_LDFLAGS)
 LDLIBS   ?= -lsane
 
 .PHONY: all test samples install uninstall deb clean
@@ -51,7 +64,7 @@ $(LIB): $(SRC)
 
 $(BUILD_DIR)/selftest: tests/selftest.c $(SRC)
 	@mkdir -p $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ tests/selftest.c $(SRC) $(LDLIBS)
+	$(CC) $(CFLAGS) -o $@ tests/selftest.c $(SRC) $(LDFLAGS) $(LDLIBS)
 
 test: $(BUILD_DIR)/selftest
 	$(BUILD_DIR)/selftest
