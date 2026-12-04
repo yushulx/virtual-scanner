@@ -127,6 +127,14 @@ typedef struct
   FILE  *fp;                      /* currently opened page, NULL = none */
   ImageInfo info;
   long   page_pixel;              /* pixels already handed out of this page */
+  /* Converted bytes of the current pixel that did not fit into the caller's
+     buffer. sane_read may be called with max_length < 3 - the SANE net daemon
+     hands out the last byte of its 8 KiB ring buffer exactly like that - and a
+     colour pixel cannot be split across two calls, so the remainder is kept
+     here instead of reporting a premature EOF. */
+  unsigned char carried[3];
+  int           carried_len;
+  int           carried_pos;
 } Scanner;
 
 static Scanner    g_scanner;
@@ -747,6 +755,8 @@ static void close_page (Scanner *s)
     s->fp = NULL;
   }
   memset (&s->info, 0, sizeof s->info);
+  s->carried_len = 0;
+  s->carried_pos = 0;
 }
 
 static SANE_Status open_page (Scanner *s, const char *path)
@@ -1159,6 +1169,8 @@ SANE_Status sane_custom_scanner_start (SANE_Handle handle)
         return SANE_STATUS_IO_ERROR;
       s->info.data_read = 0;
       s->page_pixel     = 0;
+      s->carried_len    = 0;
+      s->carried_pos    = 0;
       return SANE_STATUS_GOOD;
     }
     close_page (s); /* page complete: move on to the next one */
@@ -1202,6 +1214,9 @@ SANE_Status sane_custom_scanner_read (SANE_Handle handle, SANE_Byte *data, SANE_
   int      truncated  = 0;
   long     i;
   unsigned char *buffer;
+  unsigned char *dst;
+  unsigned char  scratch[3];
+  int      single_pixel = 0;
 
   (void) handle;
 
@@ -1211,6 +1226,21 @@ SANE_Status sane_custom_scanner_read (SANE_Handle handle, SANE_Byte *data, SANE_
 
   if (!s->fp || !data || max_length <= 0)
     return SANE_STATUS_EOF;
+
+  /* Hand out the rest of a pixel that did not fit into the previous call
+     first - those bytes are already accounted for in info.data_read. */
+  if (s->carried_pos < s->carried_len)
+  {
+    long n = max_length;
+
+    if (n > s->carried_len - s->carried_pos)
+      n = s->carried_len - s->carried_pos;
+    memcpy (data, s->carried + s->carried_pos, (size_t) n);
+    s->carried_pos += (int) n;
+    *length = (SANE_Int) n;
+    return SANE_STATUS_GOOD;
+  }
+
   if (s->info.data_read >= s->info.data_bytes)
     return SANE_STATUS_EOF;
 
@@ -1223,8 +1253,21 @@ SANE_Status sane_custom_scanner_read (SANE_Handle handle, SANE_Byte *data, SANE_
   want_pixels      = (out == OUT_BINARY) ? (long) max_length * 8 : max_length / out_channels;
   if (want_pixels > available_pixels)
     want_pixels = available_pixels;
+
+  single_pixel = 0;
   if (want_pixels <= 0)
-    return SANE_STATUS_EOF;
+  {
+    /* A colour pixel takes three bytes, but the caller's buffer may be
+       smaller than that (max_length = 1 or 2). Converting one pixel into a
+       scratch buffer and keeping the rest for the next call is what makes
+       that work - reporting EOF here truncates the page, which is exactly
+       what the SANE net daemon runs into at the end of its 8 KiB ring
+       buffer. */
+    if (out != OUT_COLOR || available_pixels <= 0)
+      return SANE_STATUS_EOF;
+    want_pixels  = 1;
+    single_pixel = 1;
+  }
 
   src_bytes = want_pixels * src_pixel_bytes;
   buffer    = malloc ((size_t) src_bytes);
@@ -1247,6 +1290,9 @@ SANE_Status sane_custom_scanner_read (SANE_Handle handle, SANE_Byte *data, SANE_
   want_pixels = got / src_pixel_bytes;
 
   bpl = (s->info.width + 7) / 8;
+  /* A single pixel that does not fit into the caller's buffer is converted
+     into scratch and handed out over the following calls. */
+  dst = single_pixel ? scratch : data;
 
   for (i = 0; i < want_pixels; i++)
   {
@@ -1288,20 +1334,20 @@ SANE_Status sane_custom_scanner_read (SANE_Handle handle, SANE_Byte *data, SANE_
     case OUT_COLOR:
       if (src_channels == 3 && legacy_gbr)
       {
-        data[written++] = (SANE_Byte) rgb[1];
-        data[written++] = (SANE_Byte) rgb[2];
-        data[written++] = (SANE_Byte) rgb[0];
+        dst[written++] = (SANE_Byte) rgb[1];
+        dst[written++] = (SANE_Byte) rgb[2];
+        dst[written++] = (SANE_Byte) rgb[0];
       }
       else
       {
-        data[written++] = (SANE_Byte) rgb[0];
-        data[written++] = (SANE_Byte) rgb[1];
-        data[written++] = (SANE_Byte) rgb[2];
+        dst[written++] = (SANE_Byte) rgb[0];
+        dst[written++] = (SANE_Byte) rgb[1];
+        dst[written++] = (SANE_Byte) rgb[2];
       }
       break;
 
     case OUT_GRAY:
-      data[written++] = (SANE_Byte) gray;
+      dst[written++] = (SANE_Byte) gray;
       break;
 
     case OUT_BINARY:
@@ -1329,14 +1375,14 @@ SANE_Status sane_custom_scanner_read (SANE_Handle handle, SANE_Byte *data, SANE_
       if (byte_pos != last_byte)
       {
         if (byte_pos > last_byte + 1)
-          memset (data + last_byte + 1, 0, (size_t) (byte_pos - last_byte - 1));
-        data[byte_pos] = 0;
+          memset (dst + last_byte + 1, 0, (size_t) (byte_pos - last_byte - 1));
+        dst[byte_pos] = 0;
         last_byte      = byte_pos;
       }
       /* SANE 1-bit polarity (like PBM): a SET bit is black ink, a clear bit
          is white paper - dark pixels must set the bit. */
       if (gray < 128)
-        data[byte_pos] |= (SANE_Byte) (1u << bit);
+        dst[byte_pos] |= (SANE_Byte) (1u << bit);
       written = last_byte + 1;
       break;
     }
@@ -1362,6 +1408,22 @@ SANE_Status sane_custom_scanner_read (SANE_Handle handle, SANE_Byte *data, SANE_
        are dropped rather than risk an endless loop */
   }
   s->page_pixel += processed;
+
+  if (single_pixel)
+  {
+    size_t n = (size_t) max_length;
+
+    if ((long) n > written)
+      n = (size_t) written;
+    memcpy (data, scratch, n);
+    s->carried_len = (int) (written - (long) n);
+    s->carried_pos = 0;
+    if (s->carried_len > 0)
+      memcpy (s->carried, scratch + n, (size_t) s->carried_len);
+    *length = (SANE_Int) n;
+    return SANE_STATUS_GOOD;
+  }
+
   *length = (SANE_Int) written;
   return *length > 0 ? SANE_STATUS_GOOD : SANE_STATUS_EOF;
 }

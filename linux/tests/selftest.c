@@ -914,6 +914,89 @@ static void test_binary_multiread (void)
   sane_custom_scanner_close (handle);
 }
 
+/* A frontend may call sane_read with a buffer that is smaller than one pixel:
+   the SANE net daemon does exactly that when only the last byte of its 8 KiB
+   ring buffer is left (max_length = 1, three channels). The page has to stay
+   complete instead of ending in a premature EOF that truncates the scan. */
+static void test_tiny_reads (void)
+{
+  char            dir[512];
+  char            path[600];
+  SANE_Handle     handle = NULL;
+  SANE_Parameters params;
+  int             pass;
+
+  printf ("tiny reads: colour pages read 1 and 2 bytes at a time stay complete\n");
+
+  join (dir, sizeof dir, g_root, "tiny");
+  make_dir (dir);
+  join (path, sizeof path, dir, "1-tiny.pnm");
+  /* Every pixel is (9, 10, 11), the whole page is 32 * 20 * 3 bytes. */
+  if (!write_sized_image (path, 1, 9, 255, 32, 20))
+  {
+    printf ("cannot create %s\n", path);
+    exit (2);
+  }
+
+  set_env ("CUSTOM_SCANNER_IMAGE_DIR", dir);
+  set_env ("CUSTOM_SCANNER_MODE", "single");
+  set_env ("CUSTOM_SCANNER_CHANNEL_ORDER", "rgb");
+  set_env ("CUSTOM_SCANNER_INDEX", NULL);
+  reset_state ("state-tiny");
+  reinit ();
+
+  CHECK (sane_custom_scanner_open ("custom_scanner:virtual", &handle) == SANE_STATUS_GOOD, "sane_open failed");
+
+  for (pass = 0; pass < 2; pass++)
+  {
+    const int     chunk = (pass == 0) ? 1 : 2;
+    SANE_Status   status = sane_custom_scanner_start (handle);
+    long          total = 0;
+    long          expected;
+
+    /* The single mode hands out the same page again, but a job is only
+       restarted on the sane_start that follows the end of the previous one. */
+    if (status == SANE_STATUS_NO_DOCS)
+      status = sane_custom_scanner_start (handle);
+    CHECK (status == SANE_STATUS_GOOD, "tiny reads: sane_start failed (%d bytes)", chunk);
+
+    memset (&params, 0, sizeof params);
+    CHECK (sane_custom_scanner_get_parameters (handle, &params) == SANE_STATUS_GOOD,
+           "tiny reads: get_parameters failed");
+    expected = (long) params.bytes_per_line * params.lines;
+    CHECK (expected == 32 * 20 * 3, "tiny reads: the page is %ld bytes, expected %d", expected, 32 * 20 * 3);
+
+    for (;;)
+    {
+      unsigned char buffer[3];
+      SANE_Int      length = -1;
+      SANE_Int      i;
+
+      status = sane_custom_scanner_read (handle, buffer, (SANE_Int) chunk, &length);
+      if (status == SANE_STATUS_EOF)
+        break;
+      CHECK (status == SANE_STATUS_GOOD, "tiny reads: sane_read returned %d", (int) status);
+      if (status != SANE_STATUS_GOOD)
+        break;
+      CHECK (length >= 1 && length <= chunk, "tiny reads: sane_read handed out %d of %d bytes", (int) length,
+             chunk);
+
+      for (i = 0; i < length; i++)
+      {
+        const int want = 9 + (int) (total % 3);
+
+        if (total < expected)
+          CHECK (buffer[i] == want, "tiny reads: byte %ld is %d, expected %d", total, buffer[i], want);
+        total++;
+      }
+    }
+
+    CHECK (total == expected, "tiny reads: read %ld of %ld bytes with %d byte buffer(s)", total, expected, chunk);
+  }
+
+  sane_custom_scanner_close (handle);
+}
+
 /* ------------------------------------------------------------------------- */
 
 int main (void)
@@ -946,6 +1029,7 @@ int main (void)
   test_channel_order ();
   test_modes ();
   test_binary_multiread ();
+  test_tiny_reads ();
   test_errors ();
 
   snprintf (command, sizeof command, "rm -rf '%s'", g_root);
