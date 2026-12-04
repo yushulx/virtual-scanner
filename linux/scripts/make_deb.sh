@@ -11,6 +11,14 @@
 # Requires: dpkg-deb (dpkg-dev), and ImageMagick for the sample images (the
 # sample set is generated when samples/ is still empty).
 #
+# The target architecture is taken from the host, unless it is overridden -
+# that is how the release workflow builds the foreign architecture packages
+# (CC / EXTRA_CFLAGS / LDLIBS are passed straight through to make):
+#
+#   ARCH=loong64 MULTIARCH=loongarch64-linux-gnu \
+#   CC=loongarch64-unknown-linux-gnu-gcc LDLIBS= \
+#     ./scripts/make_deb.sh 1.0.0
+#
 set -euo pipefail
 
 VERSION="${1:-1.0.0}"
@@ -27,7 +35,14 @@ if ! command -v dpkg-deb >/dev/null 2>&1; then
   exit 1
 fi
 
-ARCH="$(dpkg --print-architecture 2>/dev/null || dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null || echo amd64)"
+# The Debian architecture name of the package: amd64, arm64, loong64, ...
+ARCH="${ARCH:-$(dpkg --print-architecture 2>/dev/null || dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null || echo amd64)}"
+# The multiarch tuple that decides where the backend is installed:
+# x86_64-linux-gnu, aarch64-linux-gnu, loongarch64-linux-gnu, ...
+MULTIARCH="${MULTIARCH:-$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || gcc -print-multiarch 2>/dev/null || true)}"
+if [ -n "$MULTIARCH" ]; then
+  export MULTIARCH
+fi
 
 # The sample set is generated on demand so that a plain "make deb" works on a
 # fresh checkout.
@@ -48,7 +63,7 @@ trap 'rm -rf "$PKG_ROOT"' EXIT
 # drop-in instead of touching /etc/sane.d/dll.conf.
 mkdir -p "$PKG_ROOT/etc/sane.d/dll.d"
 
-echo "==> Building the backend"
+echo "==> Building the backend for $ARCH (${MULTIARCH:-no multiarch tuple})"
 make -C "$LINUX_DIR" IMAGE_DIR="$IMAGE_DIR"
 
 echo "==> Staging the package"
