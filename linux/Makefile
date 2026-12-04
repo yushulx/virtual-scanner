@@ -2,6 +2,8 @@
 #
 #   make                 build libsane-custom_scanner.so.1
 #   make test            build and run the self test (no scanner needed)
+#   make scanpage        build tests/scanpage, a minimal frontend that scans
+#                        one page through the *built* libsane-custom_scanner.so.1
 #   make samples         generate the sample image set (needs ImageMagick)
 #   sudo make install    install the backend, its configuration and the images
 #   sudo make uninstall  remove everything that "make install" copied
@@ -55,7 +57,7 @@ CFLAGS   += $(EXTRA_CFLAGS)
 LDFLAGS  += $(EXTRA_LDFLAGS)
 LDLIBS   ?= -lsane
 
-.PHONY: all test samples install uninstall deb clean
+.PHONY: all test samples install uninstall deb clean scanpage
 
 all: $(LIB)
 
@@ -68,6 +70,14 @@ $(BUILD_DIR)/selftest: tests/selftest.c $(SRC)
 
 test: $(BUILD_DIR)/selftest
 	$(BUILD_DIR)/selftest
+
+# A minimal frontend that dlopen()s the built backend and scans one page, so
+# that a package - including a cross compiled one - can be proven to work.
+$(BUILD_DIR)/scanpage: tests/scanpage.c
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ tests/scanpage.c $(LDFLAGS) -ldl
+
+scanpage: $(BUILD_DIR)/scanpage
 
 samples:
 	bash scripts/make_samples.sh

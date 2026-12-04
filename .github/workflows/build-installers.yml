@@ -242,6 +242,7 @@ jobs:
           {
             echo "CC=$cc"
             echo "EXTRA_CFLAGS=--sysroot=$sysroot -I$RUNNER_TEMP/sane-headers"
+            echo "CROSS_SYSROOT=$sysroot"
             echo "LDLIBS="
           } >> "$GITHUB_ENV"
           echo "$bin_dir" >> "$GITHUB_PATH"
@@ -272,6 +273,68 @@ jobs:
           "${CC%-gcc}-readelf" -h "$lib"
           echo "--- glibc versions required by the backend"
           "${CC%-gcc}-readelf" -V "$lib" | grep -i glibc || true
+
+      # Proves that the *packaged* backend really scans: unpack the .deb, load
+      # the installed library the way libsane does and read a full page. The
+      # cross build runs under qemu-user, so all three architectures are
+      # exercised. A second scan must return a different picture (the backend
+      # cycles through the 11 samples).
+      - name: Scan a page through the installed backend
+        run: |
+          set -euo pipefail
+
+          root="$RUNNER_TEMP/installed"
+          rm -rf "$root"
+          dpkg-deb -x "$(ls linux/dist/*.deb)" "$root"
+
+          lib="$root/usr/lib/${{ matrix.multiarch }}/sane/libsane-custom_scanner.so.1"
+          images="$root/usr/share/custom_scanner/images"
+          if [ ! -f "$lib" ]; then
+            echo "::error::$lib is missing from the package"
+            exit 1
+          fi
+          echo "backend: $lib"
+          echo "images : $(find "$images" -name '*.pnm' | wc -l) PNM files"
+
+          make -C linux scanpage
+
+          runner=()
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            sudo apt-get install -y --no-install-recommends qemu-user-static
+            if ! command -v qemu-loongarch64-static >/dev/null 2>&1; then
+              echo "::error::qemu-loongarch64-static is not available"
+              exit 1
+            fi
+            runner=(qemu-loongarch64-static -L "$CROSS_SYSROOT")
+          fi
+          echo "runtime: ${runner[*]:-native}"
+
+          export HOME="$RUNNER_TEMP/home"
+          export CUSTOM_SCANNER_IMAGE_DIR="$images"
+          mkdir -p "$HOME"
+
+          "${runner[@]}" linux/build/scanpage "$lib" "$RUNNER_TEMP/page1.pnm" | tee "$RUNNER_TEMP/scan1.txt"
+          "${runner[@]}" linux/build/scanpage "$lib" "$RUNNER_TEMP/page2.pnm" | tee "$RUNNER_TEMP/scan2.txt"
+
+          first="$(sed -n 's/^hash=//p' "$RUNNER_TEMP/scan1.txt")"
+          second="$(sed -n 's/^hash=//p' "$RUNNER_TEMP/scan2.txt")"
+          if [ -z "$first" ] || [ "$first" = "$second" ]; then
+            echo "::error::the second scan returned the same picture ($first)"
+            exit 1
+          fi
+
+          echo "--- read the page back with ImageMagick"
+          identify "$RUNNER_TEMP/page1.pnm"
+          convert "$RUNNER_TEMP/page1.pnm" "$RUNNER_TEMP/scanned-${{ matrix.deb_arch }}.png"
+
+      - name: Upload the scanned page
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scanned-${{ matrix.deb_arch }}
+          path: ${{ runner.temp }}/scanned-*.png
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload the package
         uses: actions/upload-artifact@v4
@@ -366,7 +429,11 @@ jobs:
         with:
           tag_name: ${{ needs.resolve.outputs.tag }}
           name: Virtual Scanner ${{ needs.resolve.outputs.version }}
-          files: packages/*
+          files: |
+            packages/*.exe
+            packages/*.zip
+            packages/*.deb
+            packages/*.pkg
           body: |
             Virtual scanners for Windows, Linux and macOS - version ${{ needs.resolve.outputs.version }}.
 
